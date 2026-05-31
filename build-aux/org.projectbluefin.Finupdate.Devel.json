@@ -15,6 +15,7 @@
         "--socket=wayland",
         "--talk-name=org.freedesktop.Flatpak",
         "--own-name=org.projectbluefin.Finupdate",
+        "--filesystem=xdg-cache/finupdate:create",
         "--env=RUST_LOG=finupdate=debug",
         "--env=G_MESSAGES_DEBUG=none",
         "--env=RUST_BACKTRACE=1"
@@ -26,7 +27,12 @@
         ],
         "env": {
             "CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "cc"
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "cc",
+            "CARGO_HTTP_TIMEOUT": "600",
+            "CARGO_HTTP_LOW_SPEED_LIMIT": "1",
+            "CARGO_HTTP_MULTIPLEXING": "false",
+            "CARGO_NET_RETRY": "10",
+            "CARGO_NET_GIT_FETCH_WITH_CLI": "true"
         }
     },
     "modules": [

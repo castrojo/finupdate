@@ -1,0 +1,28 @@
+// finupdate polkit rules — applies to members of the `wheel` group
+// (system administrators) rather than a hardcoded username. This is the
+// portable equivalent of what users in the wheel group can already
+// authorise themselves; the rule just skips the password prompt for the
+// specific actions finupdate triggers.
+polkit.addRule(function(action, subject) {
+    if (subject.isInGroup("wheel")) {
+        // Allow pkexec for bootc commands without password (for system updates)
+        if (action.id == "org.freedesktop.policykit.exec") {
+            var program = action.lookup("program");
+            if (program && (program.indexOf("bootc") >= 0 || program.indexOf("finupdate-runner") >= 0)) {
+                return polkit.Result.YES;
+            }
+        }
+        // System reboot via logind
+        if (action.id == "org.freedesktop.login1.reboot") {
+            return polkit.Result.YES;
+        }
+        // Systemd unit management (for disabling/enabling uupd timer and other system services)
+        if (action.id == "org.freedesktop.systemd1.manage-units") {
+            return polkit.Result.YES;
+        }
+        // Systemd unit file management (for modifying systemd configuration)
+        if (action.id == "org.freedesktop.systemd1.manage-unit-files") {
+            return polkit.Result.YES;
+        }
+    }
+});
