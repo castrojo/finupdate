@@ -58,10 +58,13 @@ d = json.load(sys.stdin)
 dated = [t for t in d["tags"] if re.search(r"\d{8}", t) and "sha256" not in t]
 print("\n".join(sorted(dated, reverse=True)[:16]))
 ')
-N_PROBE=$(echo "$SAMPLE" | wc -l)
+if [ -z "$SAMPLE" ]; then
+    echo "  no dated tags; skipping manifest HEADs"
+fi
+N_PROBE=$(printf '%s' "$SAMPLE" | grep -c . || true)
 T1=$(date +%s%N)
 echo "$SAMPLE" \
-    | xargs -P 16 -n 1 -I {} \
+    | xargs -r -P 16 -I {} \
         curl -sS -o /dev/null -I \
             -H "Authorization: Bearer $TOKEN" \
             "https://$HOST/v2/$ORG/$IMAGE/manifests/{}"

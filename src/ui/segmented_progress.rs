@@ -81,7 +81,8 @@ fn module_to_seg(key: &str) -> Option<usize> {
 /// Used by callers to avoid spurious "complete previous" transitions
 /// when e.g. Brew and Distrobox are both part of Developer Tools.
 pub fn same_segment(a: &str, b: &str) -> bool {
-    module_to_seg(a) == module_to_seg(b)
+    // Two unmapped modules are only the same segment if they are the same module.
+    a == b || matches!((module_to_seg(a), module_to_seg(b)), (Some(x), Some(y)) if x == y)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -508,12 +509,8 @@ mod tests {
     }
 
     #[test]
-    fn same_segment_two_unknowns_reports_same() {
-        // Both unknowns map to None, so `Option::eq` returns true. The
-        // caller (UpdateList state machine) never actually feeds unknown
-        // modules into this — `detect_module_start` is the only producer
-        // and it returns Some for the 4 known modules or None. Pin the
-        // behaviour anyway so a future refactor doesn't quietly change it.
-        assert!(same_segment("mystery", "another-mystery"));
+    fn same_segment_two_unknowns_are_distinct() {
+        // Both map to None; that must not suppress a transition.
+        assert!(!same_segment("mystery", "another-mystery"));
     }
 }

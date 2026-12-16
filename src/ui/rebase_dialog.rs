@@ -1530,7 +1530,12 @@ fn parse_bootc_progress(line: &str) -> Option<BootcProgress> {
     // Look for any "N/M" token where both sides are integers and N <= M.
     // bootc's output uses this for layer pulls. We don't require an explicit
     // "Layer" prefix because the wording has drifted across releases.
-    for token in trimmed.split_ascii_whitespace() {
+    // Require a layer/pull context so dates like "05/30" don't move the bar.
+    let lower = trimmed.to_ascii_lowercase();
+    let has_context = ["layer", "pull", "fetch", "chunk", "blob"]
+        .iter()
+        .any(|w| lower.contains(w));
+    for token in trimmed.split_ascii_whitespace().filter(|_| has_context) {
         if let Some((a, b)) = token.split_once('/') {
             if let (Ok(current), Ok(total)) = (a.parse::<u32>(), b.parse::<u32>()) {
                 if total > 0 && current <= total && total <= 1_000 {
@@ -2350,6 +2355,11 @@ mod tests {
                 total: 8
             })
         );
+    }
+
+    #[test]
+    fn progress_ignores_dates_without_layer_context() {
+        assert_eq!(parse_bootc_progress("Build from 05/30 is available"), None);
     }
 
     #[test]

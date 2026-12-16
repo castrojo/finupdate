@@ -248,7 +248,9 @@ impl SimpleComponent for UpdatesPanel {
 
         let back_btn = gtk::Button::builder()
             .icon_name("go-previous-symbolic")
+            .tooltip_text("Back")
             .build();
+        back_btn.update_property(&[gtk::accessible::Property::Label("Back")]);
         let back_sender = sender.input_sender().clone();
         back_btn.connect_clicked(move |_| {
             back_sender.emit(UpdatesPanelMsg::GoBack);
@@ -402,6 +404,9 @@ impl SimpleComponent for UpdatesPanel {
                             // Unreachable: Suppressed::No never blocks.
                             crate::privileged::ExecAsync::Suppressed => return,
                         };
+                        // Without this, dropping the future on timeout leaves the
+                        // child running (best effort once pkexec is root).
+                        cmd.kill_on_drop(true);
                         let timeout = std::time::Duration::from_secs(15);
                         let status = tokio::select! {
                             result = cmd.status() => {

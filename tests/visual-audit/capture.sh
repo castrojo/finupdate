@@ -39,12 +39,17 @@ case "$which" in
     *) echo "first arg must be 'reference' or 'finupdate', got: $which" >&2; exit 2 ;;
 esac
 
+if [[ "$slug" == */* || "$slug" == .* ]]; then
+    echo "slug must be a plain name, got: $slug" >&2
+    exit 2
+fi
+
 mkdir -p "$OUT_ROOT/$which"
 out_path="$OUT_ROOT/$which/$slug.png"
 
 # Helper: run on host (this script may be invoked from inside a toolbox / flatpak)
 host_run() {
-    if [[ -n "${FLATPAK_ID:-}" ]] || [[ -n "${TOOLBOX_PATH:-}" ]] || ! command -v gnome-control-center >/dev/null 2>&1; then
+    if [[ -n "${FLATPAK_ID:-}" ]] || [[ -n "${TOOLBOX_PATH:-}" ]]; then
         flatpak-spawn --host "$@"
     else
         "$@"

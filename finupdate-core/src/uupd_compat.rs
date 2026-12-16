@@ -159,15 +159,19 @@ pub fn read_config() -> UupdConfig {
 pub async fn write_config(config: &UupdConfig) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(config)?;
 
-    // Stage to a tempfile in the user's home (visible from the host via
-    // /var/home/<user>/ even from inside the Flatpak sandbox).
-    let staging = std::env::var("XDG_RUNTIME_DIR")
+    // Stage to an unpredictably named, exclusively created 0600 file: the
+    // content is later installed by root, so a guessable path is a symlink
+    // target. XDG_RUNTIME_DIR is visible from the host inside the Flatpak.
+    let staging_dir = std::env::var("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(format!("finupdate-uupd-config-{}.json", std::process::id()));
-    std::fs::write(&staging, &json)?;
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let mut staging = tempfile::Builder::new()
+        .prefix("finupdate-uupd-config-")
+        .suffix(".json")
+        .tempfile_in(staging_dir)?;
+    std::io::Write::write_all(&mut staging, &json)?;
 
-    let staging_str = staging.to_string_lossy().to_string();
+    let staging_str = staging.path().to_string_lossy().to_string();
 
     let args = [
         "install",
@@ -192,17 +196,11 @@ pub async fn write_config(config: &UupdConfig) -> anyhow::Result<()> {
         crate::privileged::Privilege::Pkexec,
         suppressed,
     ) {
-        crate::privileged::ExecAsync::Suppressed => {
-            let _ = std::fs::remove_file(&staging);
-            return Ok(());
-        }
+        crate::privileged::ExecAsync::Suppressed => return Ok(()),
         crate::privileged::ExecAsync::Run(cmd) => cmd,
     };
 
     let status = cmd.status().await?;
-
-    // Best-effort cleanup of the staging file.
-    let _ = std::fs::remove_file(&staging);
 
     if status.success() {
         Ok(())

@@ -442,6 +442,7 @@ dependencies = [
  "async-trait",
  "cbindgen",
  "chrono",
+ "finupdate-core",
  "futures",
  "gtk4",
  "libadwaita",
@@ -456,6 +457,26 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "finupdate-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures",
+ "gio",
+ "glib",
+ "oci-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

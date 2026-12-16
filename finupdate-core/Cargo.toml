@@ -18,6 +18,7 @@ rust-version = "1.85"
 # order of magnitude lighter than gtk4 + libadwaita and carry no display
 # dependency.
 [dependencies]
+tempfile = "3"
 glib = "0.22"
 gio = "0.22"
 

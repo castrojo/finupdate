@@ -494,10 +494,7 @@ impl RegistryClient {
             }
 
             if let (Some(img), Some(ver)) = (image_id, version_id) {
-                let org = if img.contains("dakota")
-                    || img.contains("bluefin")
-                    || img.contains("aurora")
-                {
+                let org = if img.contains("dakota") {
                     "projectbluefin"
                 } else {
                     "ublue-os"

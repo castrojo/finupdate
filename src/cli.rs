@@ -422,17 +422,15 @@ async fn cmd_timer(action: Option<String>) -> ExitCode {
 async fn cmd_update(system_only: bool) -> ExitCode {
     println!("Starting update sequence...");
 
-    let mut original_settings = None;
+    // Pass the override down instead of rewriting settings.json, so an
+    // interrupted run can't leave the user's preference changed.
+    let include_app_updates = !system_only && settings::Settings::load().include_app_updates;
     if system_only {
         println!("  (system-only mode forced via CLI flag)");
-        let mut settings = settings::Settings::load();
-        original_settings = Some(settings.clone());
-        settings.include_app_updates = false;
-        settings.save();
     }
 
     let (_tx_cancel, rx_cancel) = tokio::sync::oneshot::channel();
-    let mut rx = orchestrator::run(rx_cancel).await;
+    let mut rx = orchestrator::run_with(rx_cancel, include_app_updates).await;
 
     let mut exit_code = ExitCode::SUCCESS;
     while let Some(event) = rx.recv().await {
@@ -457,10 +455,6 @@ async fn cmd_update(system_only: bool) -> ExitCode {
                 exit_code = ExitCode::FAILURE;
             }
         }
-    }
-
-    if let Some(orig) = original_settings {
-        orig.save();
     }
 
     exit_code

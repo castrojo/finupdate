@@ -262,7 +262,7 @@ gui-test-onhardware suite="smoke" tags="":
     #!/usr/bin/env bash
     set -e
     trap 'just _reset-unsafe-mode' EXIT
-    cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + tags } else { "" } }}
+    cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + quote(tags) } else { "" } }}
 
 # Run the GUI tests inside an isolated headless Wayland session via
 # qecore-headless. This is what CI uses; DO NOT run on developer machines.
@@ -276,7 +276,7 @@ _gui-test-headless suite="smoke" tags="":
     set -e
     trap 'just _reset-unsafe-mode' EXIT
     qecore-headless --session-type wayland --session-desktop gnome \
-        "bash -lc 'cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + tags } else { "" } }}'"
+        "bash -lc 'cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags \\\"" + tags + "\\\"" } else { "" } }}'"
 
 # Build & install gnome-ponytail-daemon + its Python module into ~/.local.
 # Dogtail needs this under Wayland to get accurate window-IDs for click/key

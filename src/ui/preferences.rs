@@ -110,15 +110,32 @@ fn build_updates_group(
         let shared = shared.clone();
         auto_row.connect_active_notify(move |row| {
             let active = row.is_active();
-            shared.borrow_mut().auto_updates = active;
-            shared.borrow().save();
+            // Also true when we revert the switch below after a failure.
+            if active == shared.borrow().auto_updates {
+                return;
+            }
 
+            let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                crate::runtime::block_on(async move {
-                    if let Err(e) = uupd_compat::set_uupd_timer(active).await {
-                        tracing::warn!("Failed to toggle uupd.timer: {}", e);
+                let _ = tx.send(crate::runtime::block_on(uupd_compat::set_uupd_timer(
+                    active,
+                )));
+            });
+
+            let shared = shared.clone();
+            let row = row.clone();
+            gtk::glib::spawn_future_local(async move {
+                match rx.await {
+                    Ok(Ok(())) => {
+                        shared.borrow_mut().auto_updates = active;
+                        shared.borrow().save();
                     }
-                });
+                    Ok(Err(e)) => {
+                        tracing::warn!("Failed to toggle uupd.timer: {}", e);
+                        row.set_active(!active);
+                    }
+                    Err(_) => row.set_active(!active),
+                }
             });
         });
     }

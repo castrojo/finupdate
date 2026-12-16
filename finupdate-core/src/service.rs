@@ -113,7 +113,7 @@ impl Registry for HttpRegistry {
         // the tag form.
         let digest = read_booted_image_digest().unwrap_or_default();
         Some(ImageRef {
-            registry: "ghcr.io".to_string(),
+            registry: client.registry().to_string(),
             org: client.org().to_string(),
             image: client.image().to_string(),
             tag: client.stream().to_string(),

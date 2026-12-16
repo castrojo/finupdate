@@ -110,16 +110,14 @@ cargo build --release  # Release
 ### Architecture
 
 ```
+finupdate-core/src/      # UI-free library: orchestrator, service layer,
+                         # registry client, SBOM diff, settings, uupd support
 src/
 ├── main.rs              # Entry: logging + relm4 app launch
-├── config.rs            # Build-time constants (APP_ID, VERSION)
-├── config.rs.in         # Meson template → config.rs
+├── cli.rs               # finupdate-cli, the headless front end
 ├── app.rs               # Top-level component (window, state machine, actions)
-├── update_worker.rs     # Async subprocess (tokio + mpsc streaming)
-└── ui/
-    ├── mod.rs           # Module declarations
-    ├── status_view.rs   # State-driven content switcher (gtk::Stack)
-    └── log_view.rs      # Scrollable monospace text output
+└── ui/                  # Status view, rebase/preferences dialogs, progress, log
+data/finupdate-runner    # Root script run once via pkexec
 ```
 
 ### State Machine

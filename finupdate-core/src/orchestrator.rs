@@ -79,14 +79,19 @@ pub enum ModuleStatus {
 pub async fn run(
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> mpsc::UnboundedReceiver<UpdateEvent> {
+    let include_app_updates = crate::settings::Settings::load().include_app_updates;
+    run_with(cancel_rx, include_app_updates).await
+}
+
+/// [`run`] with an explicit "Include app updates" value, for callers that
+/// override the stored preference for one run.
+pub async fn run_with(
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    include_app_updates: bool,
+) -> mpsc::UnboundedReceiver<UpdateEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
-        // Honour the user's "Include app updates" toggle (Preferences →
-        // Updates group). When OFF, the runner script skips flatpak / brew /
-        // distrobox and only refreshes the bootc system image.
-        let include_app_updates = crate::settings::Settings::load().include_app_updates;
-
         // Record the real update run. This path is only reached when neither
         // dev_mode nor dry_run is set — both route to the simulator in
         // `app.rs` before reaching here — so it is always an unsuppressed
@@ -196,8 +201,8 @@ pub async fn run(
 /// /app/bin/finupdate-runner` was failing with exit 127 because the host's
 /// pkexec doesn't see anything under `/app/`. Fix: stage the script body to
 /// a host-visible temp file, then invoke that path with pkexec. The temp
-/// file is named with a `finupdate-runner-` prefix so the polkit rules
-/// (`/etc/polkit-1/rules.d/49-finupdate.rules`) match it by name.
+/// file is named with a `finupdate-runner-` prefix for readability. The polkit
+/// rules do not authorize it (anyone can create such a file), so polkit prompts.
 fn build_runner_command(system_only: bool) -> Command {
     if let Ok(mock_path) = std::env::var("FINUPDATE_TEST_MOCK_RUNNER") {
         let mut cmd = Command::new(mock_path);
@@ -787,7 +792,8 @@ mod tests {
             "su call invalid"
         );
         assert!(
-            invocations.contains("distrobox called with args: upgrade --all"),
+            invocations
+                .contains("su called with args: - mocked-human-user -c distrobox upgrade --all"),
             "distrobox call invalid"
         );
     }
