@@ -86,8 +86,8 @@ flatpak install flathub org.freedesktop.Sdk.Extension.rust-stable//25.08
 
 # Build and run
 flatpak run org.flatpak.Builder --user --install --force-clean _flatpak \
-  build-aux/org.projectbluefin.Finupdate.Devel.json
-flatpak run org.projectbluefin.Finupdate.Devel
+  build-aux/org.tunaos.finupdate.Devel.json
+flatpak run org.tunaos.finupdate.Devel
 ```
 
 **Data file templates**: Desktop and metainfo files use `.in` suffix and `@APP_ID@` / `@ICON@` placeholders. Meson's `configure_file()` substitutes these and renames the output to include the profile suffix (`.Devel`) so Flatpak export correctly associates files with the app ID.
@@ -474,7 +474,11 @@ Run through this before shipping any Bluefin utility app:
 ### Metadata
 - [ ] `.desktop` file uses `@APP_ID@` template for icon and launcher
 - [ ] AppStream metainfo passes `appstreamcli validate`
-- [ ] App ID follows `org.projectbluefin.<AppName>` convention
+- [ ] App ID follows `org.projectbluefin.<AppName>` convention — except where
+      an app publishes to the TunaOS Flatpak remote, which uses
+      `org.tunaos.<app>`. finupdate itself moved to `org.tunaos.finupdate`
+      when it started publishing there; the examples below still show the
+      projectbluefin form because that is the convention for apps that don't.
 - [ ] Content rating (`oars-1.1`) is present even if empty
 - [ ] If `DBusActivatable=true`, a matching `.service` file is installed
 
@@ -516,6 +520,72 @@ cargo run
 **Flatpak SDK versions**: GNOME Sdk 50 maps to freedesktop-sdk 25.08. The rust-stable extension must match the SDK base version (e.g., `rust-stable//25.08` for GNOME 50).
 
 When GNOME 48+ ships new widgets, bump the `features = ["v1_8"]` in your libadwaita dep.
+
+---
+
+## Registry / Image Version History
+
+### Dakota (and images using sha-only tags)
+
+**Dakota switched from date-stamped tags to pure sha-only tags around 2026-02.**
+
+Before the switch, builds were tagged `latest.20260212`, `latest.20260211`, etc. — parseable as dates directly. After the switch, every build is tagged with a 40-character git commit sha (e.g. `6ca4b317e092ef767de2526e048b7877205efed7`), plus floating `latest` / `testing` tags.
+
+**Consequence for `fetch_versions` / sha-tag probing:**
+
+`RegistryClient::fetch_versions` probes sha-only tags to recover build dates from OCI config-blob `created` timestamps. GHCR returns tags **alphabetically**, so sha hashes starting with `0`–`3` come first in the list. A naive `sha_tags[..N]` slice probes only 25% of the hash alphabet and misses all recent builds whose sha starts with `4`–`f`.
+
+**Fixes applied:**
+
+- **v3 cache key:** Use stride-sampling (`step_by(stride)`) instead of a head-slice so each probe batch covers the full hash alphabet. The cache-key version is bumped whenever this logic changes so stale caches are invalidated automatically.
+- **v4 cache key:** Removed the `if dated_tags.len() < candidate_cap` gate that suppressed sha-probing entirely when Dakota's 30+ legacy February-dated tags filled the cap. The probe now ALWAYS runs — recent sha-tagged builds were never surfaced before.
+
+**SBOM diff:** Dakota images do not use the same floating tag for booted vs. target — if both resolve to `:latest` the diff is trivially empty. Always compare using the actual OCI digest from `bootc status` (`image@sha256:...`) for booted, and the newest `ImageVersion.full_ref` for target.
+
+### GHCR's broken Referrers API — use the fallback tag
+
+GHCR returns **HTTP 303** for the OCI v1.1 Referrers endpoint (`GET /v2/<name>/referrers/<digest>`), redirecting to a non-OCI GitHub URL. `oci_client::pull_referrers` doesn't follow this, so the call silently returns no results.
+
+**Fix:** Use the spec-defined fallback tag convention. The OCI distribution spec requires registries to also expose referrers under a synthetic tag named `<image>:sha256-<hex-digest>` (i.e. the subject digest with `:` replaced by `-`). Pulling that as a manifest returns an OCI image index whose `manifests[]` entries are the referrers; each entry has an `artifactType` field you filter client-side. `oci_client::ImageIndexEntry` strips `artifactType`, so parse the raw JSON yourself.
+
+```rust
+let fallback_tag = subject_digest.replace(':', "-");
+let url = format!("https://{}/v2/{}/manifests/{}", registry, repo, fallback_tag);
+// Fetch as application/vnd.oci.image.index.v1+json, parse, find artifactType match.
+```
+
+GHCR public-repo reads still require a token even when anonymous — request `https://ghcr.io/token?service=ghcr.io&scope=repository:<repo>:pull`.
+
+## Dev Verification Workflow
+
+Three build/test surfaces, in order of cost:
+
+| Tool | What it verifies | When to use |
+|------|-----------------|-------------|
+| `just build` | Cargo compile + tests in the **toolbox** | Inner loop while editing — fast (~10–20s warm) but does NOT update the installed app |
+| `finupdate-cli` (`target/debug/finupdate-cli`) | Backend logic against live registries — no GTK | Verifying registry/SBOM/version-resolution logic without launching the GUI |
+| `just flatpak` | Full Flatpak build + install (`--install --force-clean`) | Anything UI-visible. This is the only way to actually deploy changes to the installed app the user launches |
+
+### Toolbox setup
+
+The `finupdate` toolbox container holds the build deps (rust toolchain, GTK headers, etc.) so the host stays clean. `just build` runs `toolbox run --container finupdate cargo build` automatically. If you have a clean shell, you can drop into the toolbox with `toolbox enter finupdate`.
+
+### Using the CLI to verify backend logic
+
+The CLI binary (`finupdate-cli`) exists specifically as a headless seam to test the `UpdaterService` and registry code without touching GTK. Useful for:
+
+- **Confirming the registry probe returns recent builds**: `FINUPDATE_IMAGE=ghcr.io/projectbluefin/dakota:latest target/debug/finupdate-cli versions 120` — should print ~50+ unique dates.
+- **Testing SBOM diff plumbing**: `finupdate-cli changelog <target-tag>` runs the same `fetch_and_diff_sboms` path the GUI uses. Bypasses the GUI's tokio runtime / channel plumbing so you see backend failures directly.
+- **Tracing**: `RUST_LOG=finupdate=debug` (binary name uses `_` not `-`) prints structured tracing.
+- **Image override**: `FINUPDATE_IMAGE` env var bypasses `bootc status` so you can target any image without rebooting.
+
+When the GUI shows "nothing happened" (empty diff, no commits, blank calendar), reproduce the equivalent backend call via the CLI first. If the CLI works and the GUI doesn't, the bug is in the GTK plumbing (channel, sender, redraw). If both fail, the bug is in the registry/HTTP layer.
+
+### When to run which
+
+- **Fast iteration on backend code (registry, sbom, service):** edit → `just build` → run `finupdate-cli` → repeat. No flatpak needed.
+- **UI changes (status_view, rebase_dialog, preferences, etc.):** edit → `just build` (compile-check only) → `just flatpak` (deploy) → relaunch the app. `just build` alone won't change what the user sees.
+- **Pre-PR sanity check:** `just flatpak` to ensure the Flatpak manifest still picks up new files / deps.
 
 ### libadwaita 0.9 breaking change:
 `AdwDialog::present()` now takes `Option<&impl IsA<Widget>>`:

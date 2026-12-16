@@ -20,7 +20,7 @@
 use tokio::sync::mpsc;
 
 /// Events emitted by the update worker as the subprocess runs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateEvent {
     /// A line of stdout/stderr output from the update process.
     Output(String),
@@ -40,7 +40,7 @@ pub enum UpdateEvent {
 }
 
 /// What the simulated update run should end with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimulationScenario {
     /// All four modules succeed, update completes normally.
     Success,

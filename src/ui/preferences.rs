@@ -18,7 +18,7 @@ use adw::prelude::*;
 use relm4::gtk;
 use relm4::gtk::prelude::AccessibleExt;
 
-use crate::app::AppMsg;
+use crate::app::UpdatesPanelMsg;
 use crate::settings::{Settings, UpdateInterval};
 use crate::uupd_compat::{self, UupdConfig};
 
@@ -32,9 +32,9 @@ use crate::uupd_compat::{self, UupdConfig};
 /// Reset all live as panel-action rows in the dialog now (replacing the
 /// hamburger-menu approach, per gnome-control-center convention).
 pub fn show_preferences(
-    parent: &adw::ApplicationWindow,
+    parent: &gtk::Widget,
     mut settings: Settings,
-    app_sender: relm4::Sender<AppMsg>,
+    app_sender: relm4::Sender<UpdatesPanelMsg>,
     on_change: impl Fn(Settings) + 'static,
 ) {
     // Only read the timer state if uupd is actually installed.
@@ -52,7 +52,10 @@ pub fn show_preferences(
     // settings — "Preferences" undersold its role after the main page was
     // pared back to just Check + Automatic Updates.
     dialog.set_title("Advanced");
-    dialog.set_search_enabled(false);
+    // The dialog spans several groups plus a nested Automatic Updates subpage
+    // with eight-plus rows — well past the point where HIG expects search
+    // (spec §9.4). This was disabled when the dialog was much smaller.
+    dialog.set_search_enabled(true);
 
     // ── Page ─────────────────────────────────────────────────────────────
     let page = adw::PreferencesPage::builder()
@@ -95,7 +98,8 @@ fn build_updates_group(
     let auto_row = {
         let s = shared.borrow();
         adw::SwitchRow::builder()
-            .title("Automatic Background Updates")
+            .title("_Automatic Background Updates")
+            .use_underline(true)
             .subtitle("Allow uupd to run on its daily systemd timer")
             .active(s.auto_updates)
             .visible(uupd_compat::is_uupd_installed())
@@ -106,19 +110,32 @@ fn build_updates_group(
         let shared = shared.clone();
         auto_row.connect_active_notify(move |row| {
             let active = row.is_active();
-            shared.borrow_mut().auto_updates = active;
-            shared.borrow().save();
+            // Also true when we revert the switch below after a failure.
+            if active == shared.borrow().auto_updates {
+                return;
+            }
 
+            let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                rt.block_on(async move {
-                    if let Err(e) = uupd_compat::set_uupd_timer(active).await {
-                        tracing::warn!("Failed to toggle uupd.timer: {}", e);
+                let _ = tx.send(crate::runtime::block_on(uupd_compat::set_uupd_timer(
+                    active,
+                )));
+            });
+
+            let shared = shared.clone();
+            let row = row.clone();
+            gtk::glib::spawn_future_local(async move {
+                match rx.await {
+                    Ok(Ok(())) => {
+                        shared.borrow_mut().auto_updates = active;
+                        shared.borrow().save();
                     }
-                });
+                    Ok(Err(e)) => {
+                        tracing::warn!("Failed to toggle uupd.timer: {}", e);
+                        row.set_active(!active);
+                    }
+                    Err(_) => row.set_active(!active),
+                }
             });
         });
     }
@@ -131,7 +148,8 @@ fn build_updates_group(
     let apps_row = {
         let s = shared.borrow();
         adw::SwitchRow::builder()
-            .title("Include App Updates")
+            .title("_Include App Updates")
+            .use_underline(true)
             .subtitle(
                 "Refresh Flatpaks, Homebrew, and Distrobox containers alongside the bootc image",
             )
@@ -150,7 +168,8 @@ fn build_updates_group(
     // "Configure automatic updates" — pushes a subpage that edits /etc/uupd/config.json.
     // Only shown when uupd is installed (the config file only matters then).
     let configure_row = adw::ActionRow::builder()
-        .title("Configure Automatic Updates")
+        .title("_Configure Automatic Updates")
+        .use_underline(true)
         .subtitle("Hardware checks and per-module toggles in /etc/uupd/config.json")
         .activatable(true)
         .visible(uupd_compat::is_uupd_installed())
@@ -171,7 +190,8 @@ fn build_updates_group(
     let interval_row = {
         let s = shared.borrow();
         let row = adw::ComboRow::builder()
-            .title("Check Interval")
+            .title("Check _Interval")
+            .use_underline(true)
             .subtitle("How often automatic updates run")
             .build();
         let model = gtk::StringList::new(&["Hourly", "Daily", "Weekly", "Custom"]);
@@ -188,7 +208,8 @@ fn build_updates_group(
         .build();
 
     let custom_action_row = adw::ActionRow::builder()
-        .title("Custom Interval")
+        .title("Custom Inter_val")
+        .use_underline(true)
         .subtitle("Number of hours between update checks")
         .build();
 
@@ -246,7 +267,8 @@ fn build_network_group(page: &adw::PreferencesPage, shared: &Rc<RefCell<Settings
     let metered_row = {
         let s = shared.borrow();
         adw::SwitchRow::builder()
-            .title("Pause on Metered Connections")
+            .title("_Pause on Metered Connections")
+            .use_underline(true)
             .subtitle("Suspend automatic updates on limited or cellular connections")
             .active(s.pause_on_metered)
             .build()
@@ -307,24 +329,14 @@ fn build_network_group(page: &adw::PreferencesPage, shared: &Rc<RefCell<Settings
 
 // ── System group (panel-action rows) ─────────────────────────────────────────
 //
-// Hosts the things that used to be standalone rows on the main page or
-// hamburger-menu entries: Image Source, Image History, Rebase to Previous
-// Version, Powerwash, Factory Reset. Each row dispatches an AppMsg via the
-// caller-supplied sender; navigation rows (Source / History) also close the
-// dialog so the user lands on the chosen subpage.
+// Hosts the destructive reset operations (Powerwash, Factory Reset).
+// Image Source and Rebase/Rollback are now surfaced on the main page.
 
 fn build_system_group(
     page: &adw::PreferencesPage,
     dialog: &adw::PreferencesDialog,
-    sender: relm4::Sender<AppMsg>,
+    sender: relm4::Sender<UpdatesPanelMsg>,
 ) {
-    let group = adw::PreferencesGroup::builder()
-        .title("System")
-        .description(
-            "Inspect the image source, roll back to a previous version, or reset the device.",
-        )
-        .build();
-
     // Helper: build a chevron-suffixed activatable ActionRow with the given
     // title / subtitle. The on-activate callback receives nothing; the caller
     // captures the dispatch sender.
@@ -341,40 +353,54 @@ fn build_system_group(
         row
     };
 
-    // Image Source — navigates the main StatusView stack to the source page,
-    // then closes the Advanced dialog so the user sees the subpage.
-    let source_row = make_row("Image Source", "Registry, tag, and signature policy");
-    {
-        let s = sender.clone();
-        let d = dialog.clone();
-        source_row.connect_activated(move |_| {
-            s.emit(AppMsg::ShowStatusPage("source".to_string()));
-            d.close();
-        });
-    }
-    group.add(&source_row);
+    // ── Image group ──────────────────────────────────────────────────────
+    // These three pages exist as AdwNavigationPages in status_view but had no
+    // entry point: ShowStatusPage was only ever emitted with "main", and the
+    // changelog was reachable solely through the update banner's "What's New"
+    // button — which only appears when an update is available. On an
+    // up-to-date system the image history and changelog were therefore
+    // unreachable, even though the Advanced row advertised them.
+    let image_group = adw::PreferencesGroup::builder()
+        .title("Image")
+        .description("Where this system's OS image comes from, and what has changed")
+        .build();
 
-    // Image History & Rollback — unified entry point that opens the rebase
-    // modal. Per user direction the old separate "Image History" subpage
-    // (a list of on-disk deployments) was redundant with the rebase
-    // dialog's calendar of available rollback targets; one row covers both.
-    // The rebase dialog itself surfaces past versions and lets the user
-    // pick one to roll back to.
-    let rebase_row = make_row(
-        "Image History & Rollback…",
-        "Browse previous builds and roll back the system image",
-    );
-    {
+    for (title, subtitle, tag) in [
+        (
+            "Image _Source",
+            "Registry, tag, and signing policy",
+            "source",
+        ),
+        (
+            "Image _History",
+            "Previous deployments, rollback, and pinning",
+            "history",
+        ),
+        (
+            "What's _New",
+            "Changelog and package differences for this image",
+            "changelog",
+        ),
+    ] {
+        let row = make_row(title, subtitle);
+        row.set_use_underline(true);
         let s = sender.clone();
-        let d = dialog.clone();
-        rebase_row.connect_activated(move |_| {
-            s.emit(AppMsg::ShowRebaseDialog);
-            d.close();
+        let tag = tag.to_string();
+        // Close the dialog first. These pages are pushed onto the *main
+        // window's* AdwNavigationView, so navigating while this modal is still
+        // up moves the view behind it and the user sees nothing happen.
+        let dlg = dialog.clone();
+        row.connect_activated(move |_| {
+            // force_close(), not close(): AdwDialog::close() is a *request* that
+            // emits ::close-attempt and can be refused, and it was being ignored
+            // here — the row navigated the main window while the modal stayed up,
+            // so nothing appeared to happen.
+            dlg.force_close();
+            let _ = s.send(UpdatesPanelMsg::ShowStatusPage(tag.clone()));
         });
+        image_group.add(&row);
     }
-    group.add(&rebase_row);
-
-    page.add(&group);
+    page.add(&image_group);
 
     // ── Reset group (destructive) ────────────────────────────────────────
     // Separate group so the destructive actions are visually segregated from
@@ -394,7 +420,7 @@ fn build_system_group(
     {
         let s = sender.clone();
         powerwash_row.connect_activated(move |_| {
-            s.emit(AppMsg::TriggerPowerwash);
+            s.emit(UpdatesPanelMsg::TriggerPowerwash);
             // Don't close the dialog — the confirmation modal opens on top
             // and the user may want to back out and inspect other rows.
         });
@@ -409,7 +435,7 @@ fn build_system_group(
     {
         let s = sender.clone();
         factory_row.connect_activated(move |_| {
-            s.emit(AppMsg::TriggerFactoryReset);
+            s.emit(UpdatesPanelMsg::TriggerFactoryReset);
         });
     }
     reset_group.add(&factory_row);
@@ -436,7 +462,8 @@ fn build_developer_group(page: &adw::PreferencesPage, shared: &Rc<RefCell<Settin
     let dev_row = {
         let s = shared.borrow();
         adw::SwitchRow::builder()
-            .title("Developer Mode")
+            .title("_Developer Mode")
+            .use_underline(true)
             .subtitle("Simulate updates without running uupd or touching the real system")
             .active(s.dev_mode)
             .build()
@@ -475,7 +502,8 @@ fn build_uupd_config_subpage() -> adw::NavigationPage {
         .build();
 
     let enable_hw_row = adw::SwitchRow::builder()
-        .title("Enable Hardware Checks")
+        .title("_Enable Hardware Checks")
+        .use_underline(true)
         .subtitle("Honor the thresholds below before running automatic updates")
         .active(config.borrow().checks.hardware.enable)
         .build();
@@ -621,7 +649,8 @@ fn build_uupd_config_subpage() -> adw::NavigationPage {
         .css_classes(["suggested-action", "pill"])
         .build();
     let save_row = adw::ActionRow::builder()
-        .title("Save to /etc/uupd/config.json")
+        .title("_Save to /etc/uupd/config.json")
+        .use_underline(true)
         .subtitle("Requires administrator authentication")
         .build();
     save_row.add_suffix(&save_button);

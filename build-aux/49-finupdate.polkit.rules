@@ -5,10 +5,18 @@
 // specific actions finupdate triggers.
 polkit.addRule(function(action, subject) {
     if (subject.isInGroup("wheel")) {
-        // Allow pkexec for bootc commands without password (for system updates)
+        // Allow pkexec for bootc and the installed runner (for system updates).
+        // Exact paths only: a substring match would authorize any program a
+        // user names "…bootc…". The Flatpak build stages its runner under
+        // /tmp, which is deliberately not matched, so it prompts.
         if (action.id == "org.freedesktop.policykit.exec") {
-            var program = action.lookup("program");
-            if (program && (program.indexOf("bootc") >= 0 || program.indexOf("finupdate-runner") >= 0)) {
+            var allowed = [
+                "/usr/bin/bootc",
+                "/usr/sbin/bootc",
+                "/usr/bin/finupdate-runner",
+                "/usr/local/bin/finupdate-runner"
+            ];
+            if (allowed.indexOf(action.lookup("program")) >= 0) {
                 return polkit.Result.YES;
             }
         }
@@ -16,12 +24,9 @@ polkit.addRule(function(action, subject) {
         if (action.id == "org.freedesktop.login1.reboot") {
             return polkit.Result.YES;
         }
-        // Systemd unit management (for disabling/enabling uupd timer and other system services)
-        if (action.id == "org.freedesktop.systemd1.manage-units") {
-            return polkit.Result.YES;
-        }
-        // Systemd unit file management (for modifying systemd configuration)
-        if (action.id == "org.freedesktop.systemd1.manage-unit-files") {
+        // Start/stop of the uupd timer only
+        if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                action.lookup("unit") == "uupd.timer") {
             return polkit.Result.YES;
         }
     }

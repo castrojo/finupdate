@@ -1,7 +1,7 @@
 toolbox := "finupdate"
 toolbox_image := "registry.fedoraproject.org/fedora-toolbox:43"
-manifest := "build-aux/org.projectbluefin.Finupdate.Devel.json"
-app_id := "org.projectbluefin.Finupdate.Devel"
+manifest := "build-aux/org.tunaos.finupdate.Devel.json"
+app_id := "org.tunaos.finupdate.Devel"
 
 # Show available recipes
 default:
@@ -104,10 +104,19 @@ coverage:
 
 
 # Build and install the Flatpak (full integration build)
+#
+# --disable-rofiles-fuse is required, not optional: without it the build dies
+# with "Failed to export bpf: System failure beyond the control of libseccomp"
+# before compiling anything. That error points at the sandbox, but bubblewrap
+# and `flatpak build` both work fine on their own — it is specific to
+# flatpak-builder's module step. The same flag is used by gtk-office-suite.
+#
+# Paths are absolute because `flatpak run` does not inherit the caller's cwd,
+# and --filesystem=home lets the sandboxed builder reach the source tree.
 flatpak:
-    flatpak run org.flatpak.Builder \
-        --user --install --force-clean \
-        _flatpak {{ manifest }}
+    flatpak run --filesystem=home org.flatpak.Builder \
+        --user --install --force-clean --disable-rofiles-fuse \
+        "$PWD/_flatpak" "$PWD/{{ manifest }}"
 
 # Run the installed Flatpak
 run:
@@ -125,6 +134,32 @@ flatpak-run: flatpak dock run
 # Clean Flatpak build artifacts
 clean-flatpak:
     rm -rf _flatpak .flatpak-builder
+
+# Build + install libfinupdate (the cdylib + header + pkg-config file) into
+# a prefix so a downstream gnome-control-center build can link against it.
+# Used by Dakota's BuildStream patch; see cc-panel/README.md.
+panel-install prefix="/usr/local":
+    sudo build-aux/install-libfinupdate.sh {{ prefix }}
+
+# Dev loop for the embedded panel widgets — builds the cdylib + a tiny
+# GTK harness (examples/panel-demo/) that hosts the FFI widgets in a
+# standalone window. Iterate on src/changelog_widget.rs or
+# src/rebase_widget.rs without round-tripping through a patched
+# gnome-control-center build.
+panel-demo:
+    examples/panel-demo/build-and-run.sh
+
+# End-to-end toolbox loop for the gnome-control-center "Updates" panel:
+# installs libfinupdate, clones gnome-control-center, drops in the
+# vendored panel sources, patches the cc-panel loader + panels meson,
+# builds inside the toolbox, and saves the loader/meson diffs as .patch
+# files (build-aux/cc-panel-patches/) ready to paste into the dakota
+# override element. See build-aux/test-cc-panel-in-toolbox.sh.
+#
+# Run the result with:
+#   target/cc-panel-toolbox/gnome-control-center/builddir/shell/gnome-control-center updates
+toolbox-test-cc-panel:
+    build-aux/test-cc-panel-in-toolbox.sh
 
 # Create the toolbox and install build + GUI-test deps (one-time setup).
 # Uses fedora-toolbox (which ships dnf) rather than the sealed Bluefin Dakota
@@ -172,6 +207,42 @@ _reset-unsafe-mode:
         > /dev/null 2>&1 || true
     @echo "✓ GNOME Shell unsafe_mode disabled"
 
+# ── Broadway screenshot + journal suite (the primary GUI tests) ─────────────
+#
+# Runs the app headless under gtk4-broadwayd inside the toolbox and drives it
+# with Playwright. No GNOME session, no Wayland, no gnome-ponytail-daemon —
+# which is what made the dogtail suite below unrunnable on a build host.
+#
+# Each check captures a PNG *and* asserts the JSONL action journal recorded the
+# correct privileged command, so it verifies both "does it look right" and
+# "would the right thing happen". Nothing destructive executes: the app runs
+# with --dry-run against an isolated XDG_CONFIG_HOME.
+#
+#   just gui-test                    # every check
+#   just gui-test "idle check-dialog"  # named checks only
+#
+# Screenshots land in tests/gui/screenshots/<theme>/.
+gui-test checks="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd tests/gui
+    TMPDIR=/var/tmp/pw-tmp python3 test_features.py {{ checks }}
+
+# One-time setup for the Broadway suite: Playwright + its chromium build.
+# Chromium is pointed at /var/tmp because /tmp is a small tmpfs here and a
+# full /tmp makes chromium fail to start with a confusing profile error.
+gui-test-setup:
+    python3 -m pip install --user playwright
+    mkdir -p /var/tmp/pw-tmp
+    TMPDIR=/var/tmp/pw-tmp python3 -m playwright install chromium
+
+# Launch the app under Broadway and leave it running, for manual poking.
+# Open http://localhost:8085 in a browser.
+#   just broadway                  # default geometry
+#   just broadway 360x640          # narrow, to exercise the breakpoint
+broadway size="":
+    WSIZE={{ size }} tests/gui/broadway-launch.sh
+
 # Run dogtail/behave GUI tests against the *currently installed* Flatpak,
 # inside the current GNOME Wayland session. Requires:
 #   - The Devel Flatpak is installed (`just flatpak` first).
@@ -180,11 +251,18 @@ _reset-unsafe-mode:
 #
 # Always resets GNOME Shell unsafe_mode on exit (success or failure) via
 # a bash EXIT trap — qecore leaves the host shell in unsafe mode otherwise.
-gui-test suite="smoke" tags="":
+#
+# NOTE: this is no longer the primary GUI suite — see `just gui-test` above.
+# It is kept because it is the only thing that exercises the *real* Flatpak in
+# a *real* session, including the pkexec/polkit prompts that Broadway can never
+# reach. Treat it as an on-hardware smoke test, not part of the normal loop.
+# It needs a live GNOME session plus gnome-ponytail-daemon (`just
+# install-ponytail`), neither of which exists on a build host.
+gui-test-onhardware suite="smoke" tags="":
     #!/usr/bin/env bash
     set -e
     trap 'just _reset-unsafe-mode' EXIT
-    cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + tags } else { "" } }}
+    cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + quote(tags) } else { "" } }}
 
 # Run the GUI tests inside an isolated headless Wayland session via
 # qecore-headless. This is what CI uses; DO NOT run on developer machines.
@@ -198,7 +276,7 @@ _gui-test-headless suite="smoke" tags="":
     set -e
     trap 'just _reset-unsafe-mode' EXIT
     qecore-headless --session-type wayland --session-desktop gnome \
-        "bash -lc 'cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags " + tags } else { "" } }}'"
+        "bash -lc 'cd tests/{{ suite }} && behave features/ {{ if tags != "" { "--tags \\\"" + tags + "\\\"" } else { "" } }}'"
 
 # Build & install gnome-ponytail-daemon + its Python module into ~/.local.
 # Dogtail needs this under Wayland to get accurate window-IDs for click/key

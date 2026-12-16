@@ -26,7 +26,7 @@ def _settings_path() -> Path:
     """Settings live inside the Flatpak sandbox's per-app config dir."""
     # gtk::glib::user_config_dir() inside the sandbox resolves to
     # ~/.var/app/<app-id>/config — at least on Linux/Flatpak.
-    base = Path.home() / ".var/app/org.projectbluefin.Finupdate.Devel/config"
+    base = Path.home() / ".var/app/org.tunaos.finupdate.Devel/config"
     return base / "finupdate/settings.json"
 
 
@@ -42,7 +42,11 @@ def _write_settings(**overrides) -> None:
             current = json.loads(path.read_text())
         except json.JSONDecodeError:
             current = {}
-    current.update(overrides)
+    for key, value in overrides.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
     path.write_text(json.dumps(current, indent=2))
 
 
@@ -201,7 +205,9 @@ def disable_dev_mode(context, app_id):
 
     _force_close_finupdate(context)
 
-    _write_settings(dev_mode=False, dry_run=True)
+    _write_settings(
+        dev_mode=False, dry_run=True, sim_scenario=None, mock_identity=None
+    )
 
     context.execute_steps('\n'.join([
         '* Start application "finupdate" via "command"',

@@ -10,12 +10,17 @@ jobs:
   test:
     name: Test and Build
     runs-on: ubuntu-latest
+    env:
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
     container:
       image: fedora:44
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -32,12 +37,13 @@ jobs:
             curl
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -53,17 +59,59 @@ jobs:
             -A deprecated \
             -A unused
 
+      - name: Start broadway display server
+        run: |
+          # broadwayd ships with gtk4 on Fedora; start it so the headless
+          # GTK test can run. Skip gracefully if the binary isn't present.
+          if command -v broadwayd &>/dev/null; then
+            broadwayd :0 > /tmp/broadwayd.log 2>&1 &
+            pid=$!
+            echo "BROADWAY_PID=$pid" >> "$GITHUB_ENV"
+            sleep 1
+            kill -0 "$pid" || { cat /tmp/broadwayd.log; exit 1; }
+          else
+            echo "broadwayd not found – headless GTK test will self-skip"
+          fi
+
       - name: Run Unit Tests
+        env:
+          GDK_BACKEND: broadway
+          BROADWAY_DISPLAY: ":0"
         run: cargo test --workspace --all-targets
 
+      - name: Run Dakota Image History Regression Tests
+        env:
+          GDK_BACKEND: broadway
+          BROADWAY_DISPLAY: ":0"
+          RUST_LOG: debug
+        run: |
+          # Regression tests for Dakota image history fix (commit de1dc08)
+          # Tests that sha-only tag probing works correctly for recent builds
+          cargo test --test dakota_image_history -- --test-threads=1 --nocapture
+
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8 # cargo-llvm-cov
+        with:
+          tool: cargo-llvm-cov
 
       - name: Generate Code Coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+        env:
+          GDK_BACKEND: broadway
+          BROADWAY_DISPLAY: ":0"
+        run: |
+          # Measure coverage of the testable non-UI layer.
+          # The GTK ui/ files, app.rs, dbus_progress.rs and main.rs are
+          # deliberately excluded: they require a live display server and
+          # are exercised via the GUI smoke tests rather than unit tests.
+          EXCLUDE='src/ui/|src/app\.rs|src/dbus_progress\.rs|src/main\.rs'
+          cargo llvm-cov --all-features --workspace \
+            --ignore-filename-regex "$EXCLUDE"
+          cargo llvm-cov --all-features --workspace \
+            --ignore-filename-regex "$EXCLUDE" \
+            --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}

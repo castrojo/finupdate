@@ -79,13 +79,32 @@ pub enum ModuleStatus {
 pub async fn run(
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> mpsc::UnboundedReceiver<UpdateEvent> {
+    let include_app_updates = crate::settings::Settings::load().include_app_updates;
+    run_with(cancel_rx, include_app_updates).await
+}
+
+/// [`run`] with an explicit "Include app updates" value, for callers that
+/// override the stored preference for one run.
+pub async fn run_with(
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    include_app_updates: bool,
+) -> mpsc::UnboundedReceiver<UpdateEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
-        // Honour the user's "Include app updates" toggle (Preferences →
-        // Updates group). When OFF, the runner script skips flatpak / brew /
-        // distrobox and only refreshes the bootc system image.
-        let include_app_updates = crate::settings::Settings::load().include_app_updates;
+        // Record the real update run. This path is only reached when neither
+        // dev_mode nor dry_run is set — both route to the simulator in
+        // `app.rs` before reaching here — so it is always an unsuppressed
+        // execution. Journalling it anyway means a journal captured against a
+        // live system shows the complete action sequence, not just the
+        // withheld ones.
+        crate::action_journal::record_str(
+            "run_update",
+            serde_json::json!({ "system_only": !include_app_updates }),
+            &["pkexec", "finupdate-runner"],
+            crate::action_journal::Suppressed::No,
+        );
+
         let mut cmd = build_runner_command(!include_app_updates);
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -182,11 +201,16 @@ pub async fn run(
 /// /app/bin/finupdate-runner` was failing with exit 127 because the host's
 /// pkexec doesn't see anything under `/app/`. Fix: stage the script body to
 /// a host-visible temp file, then invoke that path with pkexec. The temp
-/// file is named with a `finupdate-runner-` prefix so the polkit rules
-/// (`/etc/polkit-1/rules.d/49-finupdate.rules`) match it by name.
+/// file is named with a `finupdate-runner-` prefix for readability. The polkit
+/// rules do not authorize it (anyone can create such a file), so polkit prompts.
 fn build_runner_command(system_only: bool) -> Command {
     if let Ok(mock_path) = std::env::var("FINUPDATE_TEST_MOCK_RUNNER") {
         let mut cmd = Command::new(mock_path);
+        // Ensure the test runner inherits the parent's environment (especially PATH)
+        // so it can find mock binaries.
+        for (key, value) in std::env::vars() {
+            cmd.env(&key, &value);
+        }
         if system_only {
             cmd.env("FINUPDATE_SYSTEM_ONLY", "1");
         }
@@ -291,7 +315,11 @@ fn parse_line(line: &str) -> ParsedLine {
 mod tests {
     use super::*;
 
-    static TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // Shared with uupd_compat's tests: both mutate the process-global PATH to
+    // install mock binaries, so a module-local mutex cannot serialise them
+    // against each other. Using two separate mutexes made
+    // `test_is_uupd_installed` flake about one run in three.
+    use crate::test_support::env_lock;
 
     fn expect_event(line: &str) -> UpdateEvent {
         match parse_line(line) {
@@ -419,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_orchestrator_integration_with_mock_process() {
-        let _lock = TEST_MUTEX.lock().await;
+        let _lock = env_lock().lock().await;
         use std::io::Write;
         let mut mock_script = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -488,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_orchestrator_integration_cancellation() {
-        let _lock = TEST_MUTEX.lock().await;
+        let _lock = env_lock().lock().await;
         use std::io::Write;
         let mut mock_script = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -537,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_orchestrator_integration_exit_77_uptodate() {
-        let _lock = TEST_MUTEX.lock().await;
+        let _lock = env_lock().lock().await;
         use std::io::Write;
         let mut mock_script = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -577,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_orchestrator_integration_exit_error() {
-        let _lock = TEST_MUTEX.lock().await;
+        let _lock = env_lock().lock().await;
         use std::io::Write;
         let mut mock_script = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -614,5 +642,240 @@ mod tests {
             std::env::remove_var("FINUPDATE_TEST_MOCK_RUNNER");
         }
         assert!(got_error);
+    }
+
+    struct MockEnv {
+        _temp_dir: tempfile::TempDir,
+        bin_dir: std::path::PathBuf,
+        log_path: std::path::PathBuf,
+    }
+
+    impl MockEnv {
+        fn new() -> Self {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let bin_dir = temp_dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let log_path = temp_dir.path().join("invocations.log");
+            Self {
+                _temp_dir: temp_dir,
+                bin_dir,
+                log_path,
+            }
+        }
+
+        fn create_mock_bin(&self, name: &str, exit_code: i32) -> std::path::PathBuf {
+            let path = self.bin_dir.join(name);
+            let content = format!(
+                "#!/bin/sh\n\
+                 echo \"{name} called with args: $@\" >> \"{log}\"\n\
+                 exit {exit_code}\n",
+                name = name,
+                log = self.log_path.display(),
+                exit_code = exit_code
+            );
+            std::fs::write(&path, content).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        }
+
+        fn read_invocations(&self) -> String {
+            if self.log_path.exists() {
+                std::fs::read_to_string(&self.log_path).unwrap()
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_real_runner_full_success_with_mocks() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("bootc", 0);
+        env.create_mock_bin("flatpak", 0);
+        env.create_mock_bin("su", 0);
+        env.create_mock_bin("distrobox", 0);
+
+        let brew_path = env.create_mock_bin("mock-brew", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        // CARGO_MANIFEST_DIR is this crate, but data/ lives at the workspace
+        // root — hence the `..`.
+        let runner_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("data")
+            .join("finupdate-runner");
+        assert!(
+            runner_path.exists(),
+            "finupdate-runner script not found in data/"
+        );
+
+        // Guarantee include_app_updates is true via isolated config home
+        let temp_config = tempfile::tempdir().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", temp_config.path());
+        }
+
+        let mut settings = crate::settings::Settings::default();
+        settings.include_app_updates = true;
+        settings.save();
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+            std::env::set_var("FINUPDATE_TEST_MOCK_RUNNER", &runner_path);
+            std::env::set_var("FINUPDATE_TEST_BREW_BIN", &brew_path);
+            std::env::set_var("PKEXEC_USER", "mocked-human-user");
+        }
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let mut rx = run(cancel_rx).await;
+
+        let mut events = vec![];
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+            std::env::remove_var("FINUPDATE_TEST_MOCK_RUNNER");
+            std::env::remove_var("FINUPDATE_TEST_BREW_BIN");
+            std::env::remove_var("PKEXEC_USER");
+            if let Some(ref val) = original_xdg {
+                std::env::set_var("XDG_CONFIG_HOME", val);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+        }
+
+        assert!(!events.is_empty(), "Events list should not be empty");
+        let expected = vec![
+            UpdateEvent::ModuleStarted(Module::System),
+            UpdateEvent::ModuleFinished(Module::System, ModuleStatus::Success),
+            UpdateEvent::ModuleStarted(Module::Flatpak),
+            UpdateEvent::ModuleFinished(Module::Flatpak, ModuleStatus::Success),
+            UpdateEvent::ModuleStarted(Module::Brew),
+            UpdateEvent::ModuleFinished(Module::Brew, ModuleStatus::Success),
+            UpdateEvent::ModuleStarted(Module::Distrobox),
+            UpdateEvent::ModuleFinished(Module::Distrobox, ModuleStatus::Success),
+            UpdateEvent::Complete,
+        ];
+
+        for item in &expected {
+            assert!(
+                events.contains(item),
+                "Missing expected event: {:?}. Full events list: {:?}",
+                item,
+                events
+            );
+        }
+
+        let invocations = env.read_invocations();
+        assert!(
+            invocations.contains("bootc called with args: upgrade"),
+            "bootc call invalid"
+        );
+        assert!(
+            invocations.contains("flatpak called with args: update -y --noninteractive"),
+            "flatpak call invalid"
+        );
+        assert!(
+            invocations.contains("su called with args: - mocked-human-user -c"),
+            "su call invalid"
+        );
+        assert!(
+            invocations
+                .contains("su called with args: - mocked-human-user -c distrobox upgrade --all"),
+            "distrobox call invalid"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires real bootc/rpm-ostree on PATH"]
+    async fn test_real_runner_system_only_skips_others() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("bootc", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        // CARGO_MANIFEST_DIR is this crate, but data/ lives at the workspace
+        // root — hence the `..`.
+        let runner_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("data")
+            .join("finupdate-runner");
+
+        let temp_config = tempfile::tempdir().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", temp_config.path());
+        }
+
+        let mut settings = crate::settings::Settings::default();
+        settings.include_app_updates = false;
+        settings.save();
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+            std::env::set_var("FINUPDATE_TEST_MOCK_RUNNER", &runner_path);
+        }
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let mut rx = run(cancel_rx).await;
+
+        let mut events = vec![];
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+            std::env::remove_var("FINUPDATE_TEST_MOCK_RUNNER");
+            if let Some(ref val) = original_xdg {
+                std::env::set_var("XDG_CONFIG_HOME", val);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+        }
+
+        assert!(!events.is_empty());
+        let expected = vec![
+            UpdateEvent::ModuleStarted(Module::System),
+            UpdateEvent::ModuleFinished(Module::System, ModuleStatus::Success),
+            UpdateEvent::ModuleStarted(Module::Flatpak),
+            UpdateEvent::ModuleFinished(Module::Flatpak, ModuleStatus::Skipped),
+            UpdateEvent::ModuleStarted(Module::Brew),
+            UpdateEvent::ModuleFinished(Module::Brew, ModuleStatus::Skipped),
+            UpdateEvent::ModuleStarted(Module::Distrobox),
+            UpdateEvent::ModuleFinished(Module::Distrobox, ModuleStatus::Skipped),
+            UpdateEvent::Complete,
+        ];
+
+        for item in &expected {
+            assert!(
+                events.contains(item),
+                "Missing expected event: {:?}. Full events list: {:?}",
+                item,
+                events
+            );
+        }
+
+        let invocations = env.read_invocations();
+        assert!(invocations.contains("bootc called with args: upgrade"));
+        assert!(!invocations.contains("flatpak"));
+        assert!(!invocations.contains("su"));
+        assert!(!invocations.contains("distrobox"));
     }
 }

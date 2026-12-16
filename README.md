@@ -47,6 +47,20 @@ The app has four states:
 - Meson 0.59+
 - GTK4 and libadwaita development headers
 
+## Installing
+
+Released builds are published to the TunaOS Flatpak remote for x86_64 and
+aarch64:
+
+```bash
+flatpak remote-add --if-not-exists tuna-os https://tunaos.org/flatpak/tuna-os.flatpakrepo
+flatpak install tuna-os org.tunaos.finupdate
+```
+
+The remote is an OCI index backed by `ghcr.io/tuna-os/finupdate`; see
+[tuna-os/flatpak-index](https://github.com/tuna-os/flatpak-index). Builds are
+pushed by `.github/workflows/publish-flatpak.yml` on every push to `main`.
+
 ## Building
 
 ### Option A: Flatpak (recommended for testing)
@@ -59,10 +73,10 @@ flatpak install flathub org.flatpak.Builder
 
 # Build and install locally
 flatpak run org.flatpak.Builder --user --install --force-clean _flatpak \
-  build-aux/org.projectbluefin.Finupdate.Devel.json
+  build-aux/org.tunaos.finupdate.Devel.json
 
 # Run
-flatpak run org.projectbluefin.Finupdate.Devel
+flatpak run org.tunaos.finupdate.Devel
 ```
 
 ### Option B: Native Meson build
@@ -96,16 +110,14 @@ cargo build --release  # Release
 ### Architecture
 
 ```
+finupdate-core/src/      # UI-free library: orchestrator, service layer,
+                         # registry client, SBOM diff, settings, uupd support
 src/
 ├── main.rs              # Entry: logging + relm4 app launch
-├── config.rs            # Build-time constants (APP_ID, VERSION)
-├── config.rs.in         # Meson template → config.rs
+├── cli.rs               # finupdate-cli, the headless front end
 ├── app.rs               # Top-level component (window, state machine, actions)
-├── update_worker.rs     # Async subprocess (tokio + mpsc streaming)
-└── ui/
-    ├── mod.rs           # Module declarations
-    ├── status_view.rs   # State-driven content switcher (gtk::Stack)
-    └── log_view.rs      # Scrollable monospace text output
+└── ui/                  # Status view, rebase/preferences dialogs, progress, log
+data/finupdate-runner    # Root script run once via pkexec
 ```
 
 ### State Machine

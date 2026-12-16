@@ -159,15 +159,19 @@ pub fn read_config() -> UupdConfig {
 pub async fn write_config(config: &UupdConfig) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(config)?;
 
-    // Stage to a tempfile in the user's home (visible from the host via
-    // /var/home/<user>/ even from inside the Flatpak sandbox).
-    let staging = std::env::var("XDG_RUNTIME_DIR")
+    // Stage to an unpredictably named, exclusively created 0600 file: the
+    // content is later installed by root, so a guessable path is a symlink
+    // target. XDG_RUNTIME_DIR is visible from the host inside the Flatpak.
+    let staging_dir = std::env::var("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(format!("finupdate-uupd-config-{}.json", std::process::id()));
-    std::fs::write(&staging, &json)?;
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let mut staging = tempfile::Builder::new()
+        .prefix("finupdate-uupd-config-")
+        .suffix(".json")
+        .tempfile_in(staging_dir)?;
+    std::io::Write::write_all(&mut staging, &json)?;
 
-    let staging_str = staging.to_string_lossy().to_string();
+    let staging_str = staging.path().to_string_lossy().to_string();
 
     let args = [
         "install",
@@ -181,21 +185,22 @@ pub async fn write_config(config: &UupdConfig) -> anyhow::Result<()> {
         CONFIG_PATH,
     ];
 
-    let status = if is_flatpak() {
-        tokio::process::Command::new("flatpak-spawn")
-            .args(["--host", "pkexec"])
-            .args(args)
-            .status()
-            .await?
-    } else {
-        tokio::process::Command::new("pkexec")
-            .args(args)
-            .status()
-            .await?
+    let settings = crate::settings::Settings::load();
+    let suppressed =
+        crate::action_journal::Suppressed::from_flags(settings.dev_mode, settings.dry_run);
+
+    let mut cmd = match crate::privileged::privileged_async(
+        "write_uupd_config",
+        serde_json::json!({ "path": CONFIG_PATH }),
+        &args,
+        crate::privileged::Privilege::Pkexec,
+        suppressed,
+    ) {
+        crate::privileged::ExecAsync::Suppressed => return Ok(()),
+        crate::privileged::ExecAsync::Run(cmd) => cmd,
     };
 
-    // Best-effort cleanup of the staging file.
-    let _ = std::fs::remove_file(&staging);
+    let status = cmd.status().await?;
 
     if status.success() {
         Ok(())
@@ -257,22 +262,44 @@ fn parse_timer_state(stdout: &str) -> Option<bool> {
 }
 
 /// Enable or disable `uupd.timer` via a single pkexec elevation.
+///
+/// Routed through the [`privileged`](crate::privileged) chokepoint, so in
+/// dry-run the intent is journalled and the timer is left alone.
 pub async fn set_uupd_timer(enable: bool) -> anyhow::Result<()> {
+    let settings = crate::settings::Settings::load();
+    let suppressed =
+        crate::action_journal::Suppressed::from_flags(settings.dev_mode, settings.dry_run);
+    set_uupd_timer_with(enable, suppressed).await
+}
+
+/// [`set_uupd_timer`] with the suppression decision supplied explicitly.
+///
+/// Exists because `Settings::load()` resolves through `glib::user_config_dir()`,
+/// which GLib caches process-wide after the first call — so a test cannot
+/// reliably point it at a fixture by setting `XDG_CONFIG_HOME`. Taking the
+/// decision as a parameter makes the execution path deterministic to test, and
+/// is the better dependency shape regardless.
+pub async fn set_uupd_timer_with(
+    enable: bool,
+    suppressed: crate::action_journal::Suppressed,
+) -> anyhow::Result<()> {
     let action = if enable { "enable" } else { "disable" };
     let args = ["systemctl", action, "--now", "uupd.timer"];
 
-    let status = if is_flatpak() {
-        tokio::process::Command::new("flatpak-spawn")
-            .args(["--host", "pkexec"])
-            .args(args)
-            .status()
-            .await?
-    } else {
-        tokio::process::Command::new("pkexec")
-            .args(args)
-            .status()
-            .await?
+    let mut cmd = match crate::privileged::privileged_async(
+        "set_uupd_timer",
+        serde_json::json!({ "enable": enable }),
+        &args,
+        crate::privileged::Privilege::Pkexec,
+        suppressed,
+    ) {
+        // Report synthetic success: the caller's UI should reflect the state
+        // the user asked for, exactly as Settings::dry_run promises.
+        crate::privileged::ExecAsync::Suppressed => return Ok(()),
+        crate::privileged::ExecAsync::Run(cmd) => cmd,
     };
+
+    let status = cmd.status().await?;
 
     if status.success() {
         Ok(())
@@ -334,7 +361,7 @@ mod tests {
     /// The exact JSON shipped by upstream as `/etc/uupd/config.json`,
     /// kept as a fixture in `docs/uupd-config.example.json` so it stays in
     /// lockstep with the upstream template.
-    const UPSTREAM_TEMPLATE: &str = include_str!("../docs/uupd-config.example.json");
+    const UPSTREAM_TEMPLATE: &str = include_str!("../../docs/uupd-config.example.json");
 
     #[test]
     fn parses_upstream_template() {
@@ -412,5 +439,183 @@ mod tests {
         }"#;
         let c: UupdConfig = serde_json::from_str(extended).unwrap();
         assert!(c.checks.hardware.enable);
+    }
+
+    // Delegates to the process-wide lock: orchestrator's tests mutate PATH
+    // too, and a module-local mutex cannot serialise against them.
+    use crate::test_support::env_lock;
+
+    struct MockEnv {
+        _temp_dir: tempfile::TempDir,
+        bin_dir: std::path::PathBuf,
+    }
+
+    impl MockEnv {
+        fn new() -> Self {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let bin_dir = temp_dir.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            Self {
+                _temp_dir: temp_dir,
+                bin_dir,
+            }
+        }
+
+        fn create_mock_bin(&self, name: &str, stdout: &str, exit_code: i32) {
+            let path = self.bin_dir.join(name);
+            let content = format!(
+                "#!/bin/sh\n\
+                 echo -n \"{stdout}\"\n\
+                 exit {exit_code}\n",
+                stdout = stdout,
+                exit_code = exit_code
+            );
+            std::fs::write(&path, content).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_is_uupd_installed() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("which", "/usr/bin/uupd\n", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        let installed = is_uupd_installed();
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert!(installed);
+    }
+
+    #[tokio::test]
+    async fn test_is_uupd_not_installed() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("which", "", 1);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        let installed = is_uupd_installed();
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert!(!installed);
+    }
+
+    #[tokio::test]
+    async fn test_is_uupd_timer_active_enabled() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("systemctl", "enabled\n", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        let active = is_uupd_timer_active();
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert_eq!(active, Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_is_uupd_timer_active_disabled() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("systemctl", "disabled\n", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        let active = is_uupd_timer_active();
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert_eq!(active, Some(false));
+    }
+
+    #[tokio::test]
+    async fn test_set_uupd_timer_success() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("pkexec", "", 0);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        // Suppressed::No so the mock pkexec on PATH is actually invoked.
+        let result = set_uupd_timer_with(true, crate::action_journal::Suppressed::No).await;
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_set_uupd_timer_failure() {
+        let _lock = env_lock().lock().await;
+
+        let env = MockEnv::new();
+        env.create_mock_bin("pkexec", "", 1);
+
+        let original_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", env.bin_dir.display(), original_path);
+
+        unsafe {
+            std::env::set_var("PATH", &new_path);
+        }
+
+        // Suppressed::No so the mock pkexec on PATH is actually invoked.
+        let result = set_uupd_timer_with(true, crate::action_journal::Suppressed::No).await;
+
+        unsafe {
+            std::env::set_var("PATH", &original_path);
+        }
+
+        assert!(result.is_err());
     }
 }

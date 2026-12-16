@@ -1,3 +1,6 @@
+// Trait/types are a frontend-agnostic seam that no callsite uses yet.
+#![allow(dead_code)]
+
 //! Backend trait for finupdate operations — the seam between the GTK frontend
 //! and the underlying bootc/registry/uupd machinery.
 //!
@@ -104,11 +107,17 @@ impl Registry for HttpRegistry {
 
     async fn detect_booted_image(&self) -> Option<ImageRef> {
         let client = crate::registry_client::RegistryClient::detect().await?;
+        // Best-effort digest from bootc-status JSON. When unavailable
+        // (Dakota's composefs deploy errors, os-release fallback, etc.)
+        // we leave it empty — `as_digest_pinned_string` then degrades to
+        // the tag form.
+        let digest = read_booted_image_digest().unwrap_or_default();
         Some(ImageRef {
-            registry: "ghcr.io".to_string(),
+            registry: client.registry().to_string(),
             org: client.org().to_string(),
             image: client.image().to_string(),
             tag: client.stream().to_string(),
+            digest,
         })
     }
 
@@ -133,12 +142,23 @@ impl Registry for HttpRegistry {
 ///
 /// Mirrors the canonical bootc spec format. Frontends construct one of these
 /// from user input or from a previous `current_image()` call.
+///
+/// `digest` is populated when the source knows the actual booted manifest
+/// (today that's bootc-status JSON; os-release fallback leaves it empty).
+/// SBOM diffs need a digest-pinned ref to avoid the
+/// "latest-vs-latest = empty diff" degenerate on images whose floating
+/// tag updates between fetches (Dakota's `:latest`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ImageRef {
     pub registry: String,
     pub org: String,
     pub image: String,
     pub tag: String,
+    /// `sha256:xxx…` digest of the booted manifest, when known. Empty
+    /// strings serialise out so existing settings JSON round-trips
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
 }
 
 impl ImageRef {
@@ -155,11 +175,27 @@ impl ImageRef {
             org,
             image,
             tag: tag.to_string(),
+            digest: String::new(),
         })
     }
 
     pub fn as_string(&self) -> String {
         format!("{}/{}/{}:{}", self.registry, self.org, self.image, self.tag)
+    }
+
+    /// Digest-pinned reference (`registry/org/image@sha256:…`) when the
+    /// caller knows the actual manifest digest. Falls back to
+    /// [`Self::as_string`] when `digest` is empty — useful for callers
+    /// that want "use the most specific form available".
+    pub fn as_digest_pinned_string(&self) -> String {
+        if self.digest.is_empty() {
+            self.as_string()
+        } else {
+            format!(
+                "{}/{}/{}@{}",
+                self.registry, self.org, self.image, self.digest
+            )
+        }
     }
 }
 
@@ -179,6 +215,9 @@ pub struct FamilyInfo {
     pub name: String,
     pub base_image: String,
     pub features: Vec<Feature>,
+    /// Available streams for this family (e.g. "latest", "stable", "lts", "lts-hwe").
+    /// Used by the rebase UI to offer stream selection. First entry is the default.
+    pub streams: Vec<String>,
 }
 
 /// A switchable feature for the booted family — e.g. NVIDIA, DX, Steam Deck.
@@ -260,9 +299,31 @@ pub trait UpdaterService: Send + Sync {
         image: &ImageRef,
     ) -> Result<Vec<crate::registry_client::AvailableTag>, ServiceError>;
 
-    /// Compute the target image ref for a family + selected features. Returns
-    /// None if the combination doesn't match a published image.
-    fn resolve_target(&self, family: &FamilyInfo, features: &[String]) -> Option<ImageRef>;
+    /// Compute the target image ref for a family + selected features + stream.
+    /// Returns None if the combination doesn't match a published image.
+    ///
+    /// # Arguments
+    /// * `family` — the current family (from current_family())
+    /// * `features` — selected feature IDs (e.g. ["nvidia"], ["dx", "nvidia"])
+    /// * `stream` — the tag stream to target (e.g. "latest", "stable", "lts")
+    fn resolve_target_with_stream(
+        &self,
+        family: &FamilyInfo,
+        features: &[String],
+        stream: &str,
+    ) -> Option<ImageRef>;
+
+    /// Compute the target image ref for a family + selected features (legacy).
+    /// Defaults to the family's first (canonical) stream.
+    /// Use resolve_target_with_stream() to specify a different stream.
+    fn resolve_target(&self, family: &FamilyInfo, features: &[String]) -> Option<ImageRef> {
+        let default_stream = family
+            .streams
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("latest");
+        self.resolve_target_with_stream(family, features, default_stream)
+    }
 
     /// Switch the booted system to a new image. Progress events stream on the
     /// returned receiver; the operation is complete when `Done` or `Failed`
@@ -300,6 +361,20 @@ pub fn global() -> Arc<dyn UpdaterService> {
         .get()
         .expect("service::init() must be called before service::global()")
         .clone()
+}
+
+/// Return the process-wide UpdaterService, initialising it lazily with the
+/// default [`BootcUpdaterService`] if [`init`] hasn't been called yet.
+///
+/// Used by the FFI surface ([`crate::ffi`]) — the gnome-control-center C
+/// panel loads `libfinupdate.so` and has no Rust-side `main()` to install
+/// the service. The same default the GUI uses (`BootcUpdaterService` over
+/// the live `HttpRegistry`) is the right thing for the panel too.
+///
+/// Safe to call concurrently; `OnceLock::get_or_init` serialises the
+/// first construction.
+pub fn ensure_initialised() -> Arc<dyn UpdaterService> {
+    SERVICE.get_or_init(|| BootcUpdaterService::new()).clone()
 }
 
 /// Default in-process implementation backed by the existing registry_client
@@ -362,6 +437,7 @@ impl UpdaterService for BootcUpdaterService {
             name: fam.name.to_string(),
             base_image: fam.base_image().to_string(),
             features,
+            streams: fam.streams.iter().map(|s| s.to_string()).collect(),
         }))
     }
 
@@ -392,11 +468,34 @@ impl UpdaterService for BootcUpdaterService {
             .find(|f| f.name == family.name)?;
         let want: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
         let target_image = fam.select_image_for_features(&want)?;
+        let default_stream = fam.streams.first().copied().unwrap_or("latest");
         Some(ImageRef {
             registry: "ghcr.io".to_string(),
             org: fam.org.to_string(),
             image: target_image.to_string(),
-            tag: "stable".to_string(),
+            tag: default_stream.to_string(),
+            digest: String::new(),
+        })
+    }
+
+    fn resolve_target_with_stream(
+        &self,
+        family: &FamilyInfo,
+        features: &[String],
+        stream: &str,
+    ) -> Option<ImageRef> {
+        // Find the matching static Family for the resolution helper.
+        let fam = crate::registry_client::KNOWN_FAMILIES
+            .iter()
+            .find(|f| f.name == family.name)?;
+        let want: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
+        let target_image = fam.select_image_for_features(&want)?;
+        Some(ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: fam.org.to_string(),
+            image: target_image.to_string(),
+            tag: stream.to_string(),
+            digest: String::new(),
         })
     }
 
@@ -448,11 +547,222 @@ fn feature_subtitle(feat: &str) -> &'static str {
     }
 }
 
+/// Read the booted manifest digest (`sha256:…`) from `bootc status --json`.
+///
+/// Returns None when bootc-status can't be reached (Dakota's composefs
+/// deploy error, no bootc, not running as root from inside a sandbox).
+/// The caller treats None as "fall back to the tag form" — meaningful
+/// SBOM diffs need the digest; image-identity display doesn't.
+///
+/// Uses a 3-second timeout so the panel's first paint isn't blocked on a
+/// hung subprocess. `bootc status` typically returns in <100ms when
+/// everything's healthy.
+fn read_booted_image_digest() -> Option<String> {
+    use std::time::Duration;
+
+    let run_cmd = |cmd_path: &str, args: &[&str]| -> Option<std::process::Output> {
+        let mut cmd = std::process::Command::new(cmd_path);
+        cmd.args(args);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        return child.wait_with_output().ok();
+                    } else {
+                        return None;
+                    }
+                }
+                Ok(None) if start.elapsed() > Duration::from_secs(3) => {
+                    let _ = child.kill();
+                    return None;
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    };
+
+    let cmd_path = if crate::update_worker::is_flatpak() {
+        "flatpak-spawn"
+    } else {
+        "bootc"
+    };
+    let args: &[&str] = if crate::update_worker::is_flatpak() {
+        &["--host", "bootc", "status", "--json"]
+    } else {
+        &["status", "--json"]
+    };
+
+    let output = if let Some(out) = run_cmd(cmd_path, args) {
+        out
+    } else {
+        let cmd_path_pk = if crate::update_worker::is_flatpak() {
+            "flatpak-spawn"
+        } else {
+            "pkexec"
+        };
+        let args_pk: &[&str] = if crate::update_worker::is_flatpak() {
+            &["--host", "pkexec", "bootc", "status", "--json"]
+        } else {
+            &["bootc", "status", "--json"]
+        };
+        run_cmd(cmd_path_pk, args_pk)?
+    };
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    parse_booted_digest(&json)
+}
+
+/// Pure-function counterpart of [`read_booted_image_digest`] — extracted
+/// for unit testing without spawning `bootc status`.
+fn parse_booted_digest(json: &serde_json::Value) -> Option<String> {
+    let s = json
+        .pointer("/status/booted/image/imageDigest")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone};
+    use serde_json::json;
     use std::sync::Mutex;
+
+    // ── ImageRef digest API ───────────────────────────────────────────────
+
+    #[test]
+    fn imageref_as_digest_pinned_uses_digest_when_set() {
+        let r = ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: "projectbluefin".to_string(),
+            image: "dakota".to_string(),
+            tag: "latest".to_string(),
+            digest: "sha256:bc6d66c9".to_string(),
+        };
+        assert_eq!(
+            r.as_digest_pinned_string(),
+            "ghcr.io/projectbluefin/dakota@sha256:bc6d66c9"
+        );
+    }
+
+    #[test]
+    fn imageref_as_digest_pinned_falls_back_to_tag_when_empty() {
+        let r = ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: "projectbluefin".to_string(),
+            image: "dakota".to_string(),
+            tag: "latest".to_string(),
+            digest: String::new(),
+        };
+        assert_eq!(
+            r.as_digest_pinned_string(),
+            "ghcr.io/projectbluefin/dakota:latest"
+        );
+    }
+
+    #[test]
+    fn imageref_parse_initialises_empty_digest() {
+        let r = ImageRef::parse("ghcr.io/projectbluefin/dakota:latest").unwrap();
+        assert_eq!(r.digest, "");
+        // Round-trips through as_string without the digest.
+        assert_eq!(r.as_string(), "ghcr.io/projectbluefin/dakota:latest");
+    }
+
+    // ── parse_booted_digest ───────────────────────────────────────────────
+
+    #[test]
+    fn parse_booted_digest_pulls_from_status_json() {
+        let j = json!({
+            "status": {
+                "booted": {
+                    "image": {
+                        "imageDigest": "sha256:bc6d66c90d1e230b89f71a459fcd9f07fd72582b"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_booted_digest(&j),
+            Some("sha256:bc6d66c90d1e230b89f71a459fcd9f07fd72582b".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_booted_digest_returns_none_when_field_missing() {
+        let j = json!({ "status": { "booted": { "image": {} } } });
+        assert_eq!(parse_booted_digest(&j), None);
+    }
+
+    #[test]
+    fn parse_booted_digest_returns_none_on_empty_string() {
+        let j = json!({ "status": { "booted": { "image": { "imageDigest": "  " } } } });
+        assert_eq!(parse_booted_digest(&j), None);
+    }
+
+    // ── feature_display_name / feature_subtitle ───────────────────────────
+
+    #[test]
+    fn feature_display_name_covers_all_known_keys() {
+        let cases = [
+            ("nvidia", "NVIDIA drivers (proprietary)"),
+            ("open", "NVIDIA open kernel modules"),
+            ("dx", "Developer extras (DX)"),
+            ("hwe", "Hardware-enablement kernel (HWE)"),
+            ("gdx", "GNOME Developer extras (GDX)"),
+            ("deck", "Steam Deck profile"),
+            ("asus", "ASUS ROG tuning"),
+            ("surface", "Microsoft Surface kernel"),
+            ("framework", "Framework laptop tuning"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(feature_display_name(key), expected, "key={key}");
+        }
+    }
+
+    #[test]
+    fn feature_display_name_unknown_key_returns_generic() {
+        assert_eq!(feature_display_name("unknown-feature"), "Variant feature");
+    }
+
+    #[test]
+    fn feature_subtitle_covers_all_known_keys() {
+        let cases = [
+            ("nvidia", "Use the closed-source NVIDIA driver"),
+            ("open", "Use Mesa's NVK / NVIDIA open-source kernel driver"),
+            ("dx", "Includes container tools, IDEs, and language SDKs"),
+            (
+                "hwe",
+                "Newer kernel + drivers backported for fresh hardware",
+            ),
+            ("gdx", "GNOME-focused developer toolchain"),
+            (
+                "deck",
+                "Tuned for Steam Deck hardware (gamescope, Steam shell)",
+            ),
+            ("asus", "Kernel patches for ASUS ROG Ally / Strix laptops"),
+            ("surface", "Linux-surface kernel + camera fix-ups"),
+            ("framework", "Power profiles + fingerprint reader support"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(feature_subtitle(key), expected, "key={key}");
+        }
+    }
+
+    #[test]
+    fn feature_subtitle_unknown_key_returns_generic() {
+        assert_eq!(
+            feature_subtitle("unknown-feature"),
+            "Additional ublue extras"
+        );
+    }
 
     // ── ImageRef ─────────────────────────────────────────────────────────
 
@@ -590,6 +900,7 @@ mod tests {
             org: "projectbluefin".to_string(),
             image: "dakota".to_string(),
             tag: "latest".to_string(),
+            digest: String::new(),
         }
     }
 
@@ -640,6 +951,7 @@ mod tests {
             org: "ublue-os".to_string(),
             image: "bluefin".to_string(),
             tag: "stable".to_string(),
+            digest: String::new(),
         }));
         let svc = BootcUpdaterService::with_registry(reg);
         let fam = svc
@@ -663,6 +975,7 @@ mod tests {
             org: "some-other-org".to_string(),
             image: "random-image".to_string(),
             tag: "latest".to_string(),
+            digest: String::new(),
         }));
         let svc = BootcUpdaterService::with_registry(reg);
         assert!(svc.current_family().await.unwrap().is_none());
@@ -754,6 +1067,7 @@ mod tests {
             name: "Bluefin Stable".to_string(),
             base_image: "bluefin".to_string(),
             features: vec![],
+            streams: vec![],
         };
         let r = svc
             .resolve_target(&family, &["nvidia".to_string()])
@@ -768,6 +1082,7 @@ mod tests {
             name: "Bluefin Stable".to_string(),
             base_image: "bluefin".to_string(),
             features: vec![],
+            streams: vec![],
         };
         // "open" alone (without nvidia) isn't a published Bluefin image.
         assert!(svc.resolve_target(&family, &["open".to_string()]).is_none());
@@ -782,6 +1097,7 @@ mod tests {
             name: "Bluefin Dakota".to_string(),
             base_image: "dakota".to_string(),
             features: vec![],
+            streams: vec![],
         };
         let r = svc
             .resolve_target(&family, &["nvidia".to_string()])
@@ -798,6 +1114,7 @@ mod tests {
             name: "Fictional Family".to_string(),
             base_image: "imaginary".to_string(),
             features: vec![],
+            streams: vec![],
         };
         assert!(svc.resolve_target(&family, &[]).is_none());
     }
